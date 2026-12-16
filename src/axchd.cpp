@@ -78,8 +78,6 @@ std::unique_ptr<axchd::Archive> openArchive(const void* source,LONG_PTR len,unsi
     else input=axchd::openFileInput(static_cast<const wchar_t*>(source),std::uint64_t(len));
     return std::make_unique<axchd::Archive>(input);
 }
-template<class Info> HLOCAL makeInfo(const std::vector<axchd::ArchiveEntry>& entries){auto h=LocalAlloc(LMEM_MOVEABLE|LMEM_ZEROINIT,(entries.size()+1)*sizeof(Info));if(!h)return nullptr;auto*p=static_cast<Info*>(LocalLock(h));if(!p){LocalFree(h);return nullptr;}for(std::size_t i=0;i<entries.size();++i){std::memcpy(p[i].method,"CHD",4);p[i].position=i+1;p[i].compsize=1;p[i].filesize=ULONG_PTR(entries[i].size);if constexpr(std::is_same_v<Info,FileInfoW>){copyText(p[i].path,PATH_MAXIMUM,entries[i].path);copyText(p[i].filename,PATH_MAXIMUM,entries[i].filename);}else{copyText(p[i].path,PATH_MAXIMUM,ansi(entries[i].path));copyText(p[i].filename,PATH_MAXIMUM,ansi(entries[i].filename));}}LocalUnlock(h);return h;}
-
 template<class Info>
 void fillInfo(Info& info, const axchd::ArchiveEntry& entry, std::size_t index) {
     std::memset(&info, 0, sizeof(info));
@@ -87,6 +85,7 @@ void fillInfo(Info& info, const axchd::ArchiveEntry& entry, std::size_t index) {
     info.position = index + 1;
     info.compsize = 1;
     info.filesize = ULONG_PTR(entry.size);
+    info.timestamp = ULONG_PTR(entry.timestamp);
     if constexpr (std::is_same_v<Info, FileInfoW>) {
         copyText(info.path, PATH_MAXIMUM, entry.path);
         copyText(info.filename, PATH_MAXIMUM, entry.filename);
@@ -94,6 +93,26 @@ void fillInfo(Info& info, const axchd::ArchiveEntry& entry, std::size_t index) {
         copyText(info.path, PATH_MAXIMUM, ansi(entry.path));
         copyText(info.filename, PATH_MAXIMUM, ansi(entry.filename));
     }
+}
+
+template<class Info>
+HLOCAL makeInfo(const std::vector<axchd::ArchiveEntry>& entries) {
+    auto handle = LocalAlloc(LMEM_MOVEABLE | LMEM_ZEROINIT, (entries.size()+1)*sizeof(Info));
+    if (!handle) return nullptr;
+    auto* info = static_cast<Info*>(LocalLock(handle));
+    if (!info) {
+        LocalFree(handle);
+        return nullptr;
+    }
+    try {
+        for (std::size_t i = 0; i < entries.size(); ++i) fillInfo(info[i], entries[i], i);
+    } catch (...) {
+        LocalUnlock(handle);
+        LocalFree(handle);
+        throw;
+    }
+    LocalUnlock(handle);
+    return handle;
 }
 
 std::wstring normalizeArchivePath(std::wstring path) {

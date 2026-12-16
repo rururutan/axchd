@@ -19,6 +19,7 @@ struct ArchiveEntry {
     std::uint32_t location = 0; /**< Filesystem-specific first sector or cluster. */
     int opticalTrack = -1;    /**< Index of the optical track, or -1 for a legacy filesystem entry. */
     bool wholeTrack = false;  /**< Export the track payload instead of an ISO9660 file. */
+    std::uint64_t timestamp = 0; /**< Unix timestamp in seconds, or zero when unavailable. */
 };
 
 /** Abstract random-access source used to open a CHD. */

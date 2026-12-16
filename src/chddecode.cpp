@@ -16,7 +16,40 @@
 
 namespace axchd {
 namespace {
+std::uint64_t unixTimestamp(const SYSTEMTIME& utc, int offsetMinutes = 0) {
+    FILETIME fileTime{};
+    if (!SystemTimeToFileTime(&utc, &fileTime)) return 0;
+    ULARGE_INTEGER ticks{};
+    ticks.LowPart = fileTime.dwLowDateTime;
+    ticks.HighPart = fileTime.dwHighDateTime;
+    constexpr std::int64_t unixEpochSeconds = 11644473600LL;
+    const auto seconds = std::int64_t(ticks.QuadPart / 10000000) -
+                         unixEpochSeconds - offsetMinutes * 60;
+    return seconds > 0 ? std::uint64_t(seconds) : 0;
+}
+
+std::uint64_t isoTimestamp(const std::uint8_t* date) {
+    const int offset = date[6] < 128 ? date[6] : int(date[6]) - 256;
+    if (offset < -48 || offset > 52) return 0;
+    const SYSTEMTIME recorded{WORD(1900 + date[0]), date[1], 0, date[2],
+                              date[3], date[4], date[5], 0};
+    return unixTimestamp(recorded, offset * 15);
+}
+
 std::uint16_t le16(const std::uint8_t* p) { return std::uint16_t(p[0] | (p[1] << 8)); }
+
+std::uint64_t fatTimestamp(const std::uint8_t* entry) {
+    const auto time = le16(entry + 22);
+    const auto date = le16(entry + 24);
+    const SYSTEMTIME local{WORD(1980 + (date >> 9)), WORD((date >> 5) & 15), 0,
+                           WORD(date & 31), WORD(time >> 11),
+                           WORD((time >> 5) & 63), WORD((time & 31) * 2), 0};
+    FILETIME validated{};
+    SYSTEMTIME utc{};
+    if (!SystemTimeToFileTime(&local, &validated) ||
+        !TzSpecificLocalTimeToSystemTimeEx(nullptr, &local, &utc)) return 0;
+    return unixTimestamp(utc);
+}
 std::uint32_t le32(const std::uint8_t* p) { return std::uint32_t(p[0] | (p[1] << 8) | (p[2] << 16) | (p[3] << 24)); }
 
 class FileInput final : public Input {
@@ -156,7 +189,8 @@ struct Archive::Impl {
                     const auto location = le32(record+2);
                     const auto bytes = le32(record+10);
                     if (record[25] & 2) isoDirectory(location, bytes, path+name+L"\\", seen);
-                    else files.push_back({path, name, bytes, location});
+                    else files.push_back({path, name, bytes, location, -1, false,
+                                          isoTimestamp(record + 18)});
                 }
                 p += size;
             }
@@ -285,7 +319,7 @@ struct Archive::Impl {
     std::vector<std::uint8_t> chain(std::uint32_t c){std::vector<std::uint8_t>r;std::set<std::uint32_t>seen;while(c>=2&&!eoc(c)&&seen.insert(c).second){auto b=sectors(clusterSector(c),spc);r.insert(r.end(),b.begin(),b.end());c=nextCluster(c);}return r;}
     static std::wstring shortName(const std::uint8_t*p){std::string n((char*)p,8),x((char*)p+8,3);while(!n.empty()&&n.back()==' ')n.pop_back();while(!x.empty()&&x.back()==' ')x.pop_back();return decodeIsoName((const std::uint8_t*)(x.empty()?n:n+"."+x).data(),x.empty()?n.size():n.size()+1+x.size());}
     static std::wstring lfn(const std::uint8_t*p){std::wstring r;for(int x:{1,3,5,7,9,14,16,18,20,22,24,28,30}){auto c=le16(p+x);if(c&&c!=0xffff)r.push_back(wchar_t(c));}return r;}
-    void fatDirectory(const std::vector<std::uint8_t>&d,const std::wstring&path,std::set<std::uint32_t>&anc){std::vector<std::wstring>longs;for(std::size_t p=0;p+32<=d.size();p+=32){if(!d[p])break;if(d[p]==0xe5){longs.clear();continue;}auto a=d[p+11];if(a==0x0f){longs.insert(longs.begin(),lfn(&d[p]));continue;}if(a&8){longs.clear();continue;}std::wstring name;if(longs.empty())name=shortName(&d[p]);else for(auto&q:longs)name+=q;longs.clear();if(name==L"."||name==L".."||name.empty())continue;auto c=(std::uint32_t(le16(&d[p+20]))<<16)|le16(&d[p+26]);auto bytes=le32(&d[p+28]);if(a&0x10){if(c>=2&&anc.insert(c).second){fatDirectory(chain(c),path+name+L"\\",anc);anc.erase(c);}}else files.push_back({path,name,bytes,c});}}
+void fatDirectory(const std::vector<std::uint8_t>&d,const std::wstring&path,std::set<std::uint32_t>&anc){std::vector<std::wstring>longs;for(std::size_t p=0;p+32<=d.size();p+=32){if(!d[p])break;if(d[p]==0xe5){longs.clear();continue;}auto a=d[p+11];if(a==0x0f){longs.insert(longs.begin(),lfn(&d[p]));continue;}if(a&8){longs.clear();continue;}std::wstring name;if(longs.empty())name=shortName(&d[p]);else for(auto&q:longs)name+=q;longs.clear();if(name==L"."||name==L".."||name.empty())continue;auto c=(std::uint32_t(le16(&d[p+20]))<<16)|le16(&d[p+26]);auto bytes=le32(&d[p+28]);if(a&0x10){if(c>=2&&anc.insert(c).second){fatDirectory(chain(c),path+name+L"\\",anc);anc.erase(c);}}else files.push_back({path,name,bytes,c,-1,false,fatTimestamp(d.data()+p)});}}
     static bool fatBoot(const std::vector<std::uint8_t>&b){if(b.size()<512||b[510]!=0x55||b[511]!=0xaa||(b[0]!=0xeb&&b[0]!=0xe9))return false;auto s=le16(&b[11]);auto c=b[13];return(s==512||s==1024||s==2048||s==4096)&&c&&!(c&(c-1))&&le16(&b[14])&&(b[16]==1||b[16]==2);}
     void parseFat(){auto b=unit(0);if(b.size()>=512&&b[510]==0x55&&b[511]==0xaa&&!fatBoot(b)){bool found=false;for(int i=0;i<4;i++){auto*p=&b[446+i*16];if(p[4]){part=le32(p+8);b=unit(part);if(fatBoot(b)){found=true;break;}}}if(!found)throw std::runtime_error("No FAT partition");}else if(!fatBoot(b))throw std::runtime_error("No FAT filesystem");bps=le16(&b[11]);spc=b[13];auto reserved=le16(&b[14]);auto fats=b[16];auto roots=le16(&b[17]);std::uint32_t total=le16(&b[19]);if(!total)total=le32(&b[32]);std::uint32_t fatSecs=le16(&b[22]);if(!fatSecs)fatSecs=le32(&b[36]);auto rootSecs=(roots*32+bps-1)/bps;fatStart=part+reserved;rootStart=fatStart+fats*fatSecs;dataStart=rootStart+rootSecs;auto clusters=(total-reserved-fats*fatSecs-rootSecs)/spc;fatBits=clusters<4085?12:clusters<65525?16:32;std::set<std::uint32_t>a;if(fatBits==32)fatDirectory(chain(le32(&b[44])),L"",a);else fatDirectory(sectors(rootStart,rootSecs),L"",a);}
     std::vector<std::uint8_t> extract(std::size_t i) {
